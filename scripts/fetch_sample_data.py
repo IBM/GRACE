@@ -3,9 +3,9 @@
 
 #!/usr/bin/env python3
 """
-Download a CCS sample from PubChem (CCSbase source).
+Download CCS data from PubChem.
 
-For each hard-coded PubChem CID the script fetches CCS values from the
+Default: a CCS sample from the CCSbase source.  For each hard-coded PubChem CID the script fetches CCS values from the
 CCSbase source and the corresponding SMILES.  Each (CID, adduct) pair
 becomes one row; replicate measurements are averaged.
 
@@ -15,10 +15,20 @@ The output CSV contains one row per (molecule, adduct) combination
 (185 rows for the default CID list).
 Output CSV columns: index, smiles, adducts, label
 
+--ccsbench_pubchem: the CCSBench subset available in PubChem
+(5,941 rows).  Each row of the pointer file (pubchem_cid, adduct, anid, ref,
+k, n) points to one PubChem CCS value: within annotation `anid`, among the
+`adduct` values whose data block cites `ref`, the k-th smallest of the n
+values present at release.  `index` is the 0-based pointer row.  SMILES are
+PubChem's, with the largest fragment kept, neutralised and canonicalised by
+RDKit.  Rows PubChem can no longer resolve are omitted and reported, and a
+warning lists rows whose data block no longer holds n values.
+
 Usage
 -----
     python scripts/fetch_sample_data.py
     python scripts/fetch_sample_data.py -o my_out.csv
+    python scripts/fetch_sample_data.py --ccsbench_pubchem
 """
 
 import argparse
@@ -27,6 +37,7 @@ import json
 import re
 import sys
 import time
+import urllib.error
 import urllib.request
 from collections import defaultdict
 from pathlib import Path
@@ -56,20 +67,37 @@ PROPS_URL = (
     "property/SMILES/JSON"
 )
 
+ANNOTATIONS_URL = (
+    "https://pubchem.ncbi.nlm.nih.gov/rest/pug_view/annotations/heading/JSON"
+    "?heading=Collision%20Cross%20Section&heading_type=Compound&page={page}"
+)
+CCSBENCH_DIR = Path(__file__).resolve().parent.parent / "data" / "fetch_input"
+
 TARGET_ADDUCTS  = {"[M+H]+", "[M-H]-", "[M+Na]+"}
 PROPS_BATCH_SIZE = 100
 REQUEST_DELAY    = 0.34   # ~3 requests/s — PubChem's recommended rate limit
 
 # Matches lines like "154.23 Å² [M+H]+"  (Å = U+212B, ² = U+00B2)
 CCS_RE = re.compile(r"^([\d.]+)\s*\u212b\u00b2\s*(\[M[^\]]+\][\+\-])")
+# Same, also accepting U+00C5 for Å and multiply charged adducts
+CCS_ANY_RE = re.compile(r"^\s*([0-9.]+)\s*[\u212b\u00c5]\u00b2\s*(\[[^\]]+\][0-9]*[+-]+)")
 
 
 def fetch_json(url: str) -> dict:
-    """GET url, wait for the polite delay, and return parsed JSON."""
-    time.sleep(REQUEST_DELAY)
+    """GET url, wait for the polite delay, and return parsed JSON.
+
+    Retries with backoff on rate limits (429) and transient server errors.
+    """
     req = urllib.request.Request(url, headers={"Accept": "application/json"})
-    with urllib.request.urlopen(req, timeout=60) as resp:
-        return json.loads(resp.read().decode())
+    for attempt in range(6):
+        time.sleep(REQUEST_DELAY)
+        try:
+            with urllib.request.urlopen(req, timeout=120) as resp:
+                return json.loads(resp.read().decode())
+        except (urllib.error.URLError, TimeoutError) as exc:
+            if getattr(exc, "code", 503) not in (429, 500, 502, 503, 504) or attempt == 5:
+                raise
+            time.sleep(2 ** attempt)
 
 
 def find_section(obj, heading: str) -> dict | None:
@@ -131,6 +159,68 @@ def fetch_ccs_for_cid(cid: int) -> dict[str, float]:
     return {adduct: sum(vals) / len(vals) for adduct, vals in raw.items()}
 
 
+def fetch_all_ccs() -> dict[tuple[int, str, str, str], list[float]]:
+    """Return {(cid, anid, adduct, ref): sorted CCS values} for all PubChem CCS annotations."""
+    values: dict[tuple[int, str, str, str], list[float]] = defaultdict(list)
+    page, pages = 1, 1
+    while page <= pages:
+        ann = fetch_json(ANNOTATIONS_URL.format(page=page))["Annotations"]
+        pages = ann["TotalPages"]
+        print(f"  CCS annotations: page {page}/{pages}", flush=True)
+        for rec in ann["Annotation"]:
+            for block in rec.get("Data", []):
+                ref = (block.get("Reference") or [""])[0].split(" | ")[0]
+                for sv in block.get("Value", {}).get("StringWithMarkup", []):
+                    m = CCS_ANY_RE.match(sv.get("String", ""))
+                    if m:
+                        for cid in rec.get("LinkedRecords", {}).get("CID", []):
+                            values[(cid, str(rec["ANID"]), m.group(2), ref)].append(float(m.group(1)))
+        page += 1
+    return {key: sorted(vals) for key, vals in values.items()}
+
+
+def fetch_ccsbench(pointers: str, output: str) -> None:
+    """Rebuild the CCSBench subset from the pointer file."""
+    from rdkit import Chem, RDLogger
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+    RDLogger.DisableLog("rdApp.*")
+
+    with open(pointers, newline="") as fh:
+        rows = list(csv.DictReader(fh))
+    print(f"Fetching {len(rows)} CCSBench rows from PubChem …")
+    ccs = fetch_all_ccs()
+
+    lfc, uncharger = rdMolStandardize.LargestFragmentChooser(), rdMolStandardize.Uncharger()
+    smiles: dict[int, str] = {}
+    for cid, smi in fetch_properties(sorted({int(r["pubchem_cid"]) for r in rows})).items():
+        mol = Chem.MolFromSmiles(smi)
+        if mol is not None:
+            smiles[cid] = Chem.MolToSmiles(uncharger.uncharge(lfc.choose(mol)))
+
+    missing: list[int] = []
+    changed: list[str] = []
+    with open(output, "w", newline="") as fh:
+        writer = csv.writer(fh)
+        writer.writerow(["index", "smiles", "adducts", "label"])
+        for idx, r in enumerate(rows):
+            cid, k, n = int(r["pubchem_cid"]), int(r["k"]), int(r["n"])
+            vals = ccs.get((cid, r["anid"], r["adduct"], r["ref"]), [])
+            if vals and len(vals) != n:
+                changed.append(f"{idx} (n {n}->{len(vals)})")
+            if k > len(vals) or cid not in smiles:
+                missing.append(idx)
+                continue
+            writer.writerow([idx, smiles[cid], r["adduct"], vals[k - 1]])
+
+    print(f"Done. {len(rows) - len(missing)}/{len(rows)} rows written to {output}.")
+    if missing:
+        print(f"  Warning: not found in PubChem (pointer rows): {missing}", file=sys.stderr)
+    if changed:
+        print(f"  Warning: PubChem added or removed values in the data block of {len(changed)} rows "
+              f"since release; their labels may come from a different measurement (pointer rows): "
+              f"{', '.join(changed)}", file=sys.stderr)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=__doc__,
@@ -138,9 +228,18 @@ def main() -> None:
     )
     parser.add_argument("-o", "--output", default="data/data.csv",
                         help="Output CSV path (default: data/data.csv)")
+    parser.add_argument("--ccsbench_pubchem", action="store_true",
+                        help="Download the CCSBench subset from PubChem (5,941 rows) "
+                             "instead of the 185-row sample; requires RDKit")
+    parser.add_argument("--pointers", default=str(CCSBENCH_DIR / "ccsbench_cid_adduct.csv"),
+                        help="--ccsbench_pubchem pointer file (default: data/fetch_input/ccsbench_cid_adduct.csv)")
     args = parser.parse_args()
 
     Path(args.output).parent.mkdir(parents=True, exist_ok=True)
+
+    if args.ccsbench_pubchem:
+        fetch_ccsbench(args.pointers, args.output)
+        return
 
     print(f"Fetching data for {len(SAMPLE_CIDS)} CIDs from PubChem …")
 

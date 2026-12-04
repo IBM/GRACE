@@ -46,6 +46,31 @@ in square angstroms. `data/splits/` holds two splits, each a JSON file with
 | `random` | rows at random, 80/10/10 | interpolation |
 | `adduct_sensitive` | by molecule; whichever molecules shift most across adducts go to val and test | adduct-driven generalization |
 
+### CCSBench subset from PubChem
+
+The `--ccsbench_pubchem` option downloads the part of the training dataset
+(CCSBench) that is available in PubChem: 5,941 of the 9,209 entries (65%), as
+of December 2026. It requires RDKit, which is installed with the package.
+
+```bash
+python scripts/fetch_sample_data.py --ccsbench_pubchem -o data/ccsbench_pubchem.csv
+```
+
+Each row of `data/fetch_input/ccsbench_cid_adduct.csv` points to one
+PubChem CCS value. The output has the same four columns as `data.csv`.
+`index` is the row number in the pointer file. SMILES are PubChem's, with salts
+removed, charges neutralised and canonicalised (RDKit).
+
+The script reports later changes on the PubChem side:
+
+- rows that PubChem no longer resolves are left out, and their row numbers are printed;
+- a warning lists rows whose data block no longer holds `n` values.
+
+No split is provided for this subset. The `data/splits/` files index the sample
+data and do not apply to it.
+
+## Conformer cache
+
 Build the conformer cache before training. The cache is a pickle of tokenised
 encoder inputs and is not kept in the repository.
 
